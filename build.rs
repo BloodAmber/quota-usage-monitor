@@ -18,6 +18,13 @@ fn main() {
         .set_version_info(VersionInfo::PRODUCTVERSION, numeric_version);
 
     res.compile().expect("Failed to compile Windows resources");
+    // winres 0.1.12 archives the GNU resource object. It defines no referenced
+    // symbols, so linkers can skip it and leave the EXE without a .rsrc section.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        let object = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+            .join("resource.o");
+        println!("cargo:rustc-link-arg={}", object.display());
+    }
 }
 
 fn embed_settings_payload() {

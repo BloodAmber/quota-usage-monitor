@@ -4,7 +4,7 @@
 
 [下载 Windows x64 便携版](https://github.com/BloodAmber/quota-usage-monitor/releases/latest) · [上游项目](https://github.com/rozsazoltan/quota-usage-monitor)
 
-退出旧版监控器后运行 `quota-usage-agy.exe`，已有设置会保留。以下改动适用于本分支提供的 EXE。上游自动更新和包管理器安装的版本可能不包含这些改动。
+退出旧版监控器后运行 `Quota.exe`，已有设置会保留。以下改动适用于本分支提供的 EXE。上游自动更新和包管理器安装的版本可能不包含这些改动。
 
 - 在只有一个已登录的 T3 Code Antigravity 配置时，直接查询该账号的 Gemini 5 小时和每周额度，无需打开 Antigravity 桌面端。登录续期由原客户端负责。
 - 开启「自适应刷新」后，Codex 和 Antigravity 检测到本地会话文件变化时会分别提前刷新。每 2 秒检查文件大小和修改时间，不读取对话内容。同一服务的活动刷新至少相隔 10 秒，实际显示时间取决于网络及服务端更新速度。
@@ -33,7 +33,7 @@ Quota Usage Monitor is a lightweight, portable, easy-to-use, customizable, open-
 
 ### Portable download
 
-Download and run `quota-usage-agy.exe` from the [latest fork release](https://github.com/BloodAmber/quota-usage-monitor/releases/latest). No installer is needed. The native settings UI and its WinUI 3 framework files are included. The package manager commands below install the upstream distribution.
+Download and run `Quota.exe` from the [latest fork release](https://github.com/BloodAmber/quota-usage-monitor/releases/latest). No installer is needed. The native settings UI and its WinUI 3 framework files are included. The package manager commands below install the upstream distribution.
 
 ### Scoop and marcosnils/bin
 

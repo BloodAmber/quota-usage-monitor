@@ -55,6 +55,13 @@ pub fn create_icon() -> HICON {
     load_embedded_app_icon()
 }
 
+#[test]
+fn executable_contains_extractable_tray_icon() {
+    let icon = create_icon();
+    assert!(!icon.is_invalid(), "missing embedded application icon");
+    unsafe { DestroyIcon(icon).unwrap() };
+}
+
 fn load_embedded_app_icon() -> HICON {
     unsafe {
         let mut exe_buf = [0u16; 260];
