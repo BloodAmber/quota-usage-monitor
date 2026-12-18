@@ -1,5 +1,15 @@
 # Quota Usage Monitor
 
+## Codex 与 Antigravity CLI 增强版
+
+[下载 Windows x64 便携版](https://github.com/BloodAmber/quota-usage-monitor/releases/latest) · [上游项目](https://github.com/rozsazoltan/quota-usage-monitor)
+
+退出旧版监控器后运行 `quota-usage-agy.exe`，已有设置会保留。以下改动适用于本分支提供的 EXE。上游自动更新和包管理器安装的版本可能不包含这些改动。
+
+- 在只有一个已登录的 T3 Code Antigravity 配置时，直接查询该账号的 Gemini 5 小时和每周额度，无需打开 Antigravity 桌面端。登录续期由原客户端负责。
+- 开启「自适应刷新」后，Codex 和 Antigravity 检测到本地会话文件变化时会分别提前刷新。每 2 秒检查文件大小和修改时间，不读取对话内容。同一服务的活动刷新至少相隔 10 秒，实际显示时间取决于网络及服务端更新速度。
+- 原有定时刷新和手动刷新仍可用。其他设备上的活动、较早的 Codex 会话和未写入本地文件的活动依靠定时刷新。服务端未提供周额度时显示 `--`。
+
 Quota Usage Monitor is a lightweight, portable, easy-to-use, customizable, open-source Windows taskbar widget for monitoring usage limits and reset times across **Claude Code, Codex, Antigravity, OpenCode Go, Cursor, Grok Build, GitHub Copilot, and other providers**. Configure it through a **native Windows settings GUI**, with a live appearance preview and separate logo and color controls for each provider.
 
 ![Quota Usage Monitor showcasing dark and light widget themes, segmented progress bars, appearance customization, and the native Windows settings interface. Widget previews use sample data.](.github/quota-usage-monitor-showcase.png)
@@ -23,7 +33,7 @@ Quota Usage Monitor is a lightweight, portable, easy-to-use, customizable, open-
 
 ### Portable download
 
-Download and run `quota-usage.exe` from the [latest release](https://github.com/rozsazoltan/quota-usage-monitor/releases/latest). No installer is needed; settings and their WinUI 3 framework files are included.
+Download and run `quota-usage-agy.exe` from the [latest fork release](https://github.com/BloodAmber/quota-usage-monitor/releases/latest). No installer is needed. The native settings UI and its WinUI 3 framework files are included. The package manager commands below install the upstream distribution.
 
 ### Scoop and marcosnils/bin
 
@@ -68,7 +78,7 @@ The app's uninstaller removes its private settings-companion cache. External pac
 | --- | --- |
 | Claude Code | Run `claude`, then `/login`. Windows CLI credentials are detected; WSL credentials can be used as a fallback. Claude Desktop sign-in is **not** supported. |
 | Codex | Install the Codex CLI and sign in with `codex`. |
-| Antigravity | Sign in to Antigravity. The monitor reads its OAuth token from Windows Credential Manager under `gemini:antigravity`. |
+| Antigravity | Sign in through T3 Code, standalone `agy`, or the Antigravity desktop app. See the account selection notes below. |
 | OpenCode Go | Configure the workspace ID and console session cookie as described below. |
 | Cursor | Sign in to Cursor; its local session is detected automatically. `CURSOR_SESSION_TOKEN` can override it. |
 | Grok Build | Sign in with `grok login`. The monitor reads the CLI session from `%USERPROFILE%\.grok\auth.json`; `GROK_HOME` selects a different home directory. Only xAI sign-in entries are used, not stored API keys or other identity-provider sessions. |
@@ -98,7 +108,7 @@ The monitor reads local credentials for enabled providers and sends authenticate
 At startup, enabled providers whose credentials are unavailable are switched off and the updated selection is saved before polling begins. Sign in and enable them again in Settings when ready. Debug-only Development overrides remain temporary and do not change this saved selection.
 
 - Claude Code credentials come from `~/.claude/.credentials.json`, `CLAUDE_CONFIG_DIR` on Windows, or a WSL fallback. Codex credentials come from `$CODEX_HOME/auth.json` or `~/.codex/auth.json`.
-- Expired Claude Code, Codex, or Grok sessions may trigger a background refresh through the owning CLI. The monitor does not directly rewrite their credential files. For expired Antigravity credentials, reopen Antigravity and sign in.
+- Expired Claude Code, Codex, or Grok sessions may trigger a background refresh through the owning CLI. The monitor does not directly rewrite their credential files. For Antigravity, use the signed-in client to renew expired credentials. The monitor watches for credential changes.
 - Local preferences and state include provider selection, appearance, language, polling, placement, visibility, quota-row options, alert thresholds, notification deduplication keys, and the last update-check time.
 - Extracted settings payloads are SHA-256 verified on reuse and held read-only while the companion runs. Extraction rejects unexpected files and reparse points.
 
@@ -159,3 +169,13 @@ Provider icon sources include [Lobe Icons](https://github.com/lobehub/lobe-icons
 ## License
 
 Licensed under the [GNU Affero General Public License v3 or later](LICENSE).
+
+## Antigravity CLI support in this build
+
+On its first poll the monitor chooses a single signed-in T3 Code Antigravity profile under `~/.t3/userdata/providers/antigravity`. It uses the profile access token for the existing Google quota requests. It never writes the T3 token or launches the managed T3 executable. After a sign-out it waits for credentials at the same path. Restart the monitor to select a different profile.
+
+Without a unique T3 profile, the monitor checks the standalone CLI token file and Windows Credential Manager (`gemini:antigravity`). It looks for `agy.exe` in `~/.local/bin`, `~/.gemini/antigravity/bin` and absolute PATH entries, and runs `agy usage --json` with a 30-second timeout and CLI auto-update disabled. If the CLI cannot supply Gemini quota, the monitor uses the Google endpoints.
+
+The quota summary request uses the versioned `antigravity/cli/` client identifier because the bare `antigravity` identifier can omit both Gemini windows. If Gemini is still missing, the monitor prefers Gemini entries from the model list. The weekly row displays `--` when no weekly quota is supplied.
+
+With adaptive refresh enabled, the monitor checks recent Codex rollout and Antigravity conversation file sizes and modification times every two seconds without reading conversation contents. Changes request an early refresh for that provider. Activity-triggered requests start at least ten seconds apart per provider and respect authentication pauses and server backoff. The configured timer still covers idle sessions, older Codex sessions and usage on other devices. Turn off adaptive refresh to use the normal timer alone.

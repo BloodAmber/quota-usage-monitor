@@ -1,3 +1,5 @@
+mod agy;
+pub(crate) use agy::activity_dir as agy_activity_dir;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -168,7 +170,7 @@ struct AntigravityQuotaSummaryResponse {
 
 #[derive(Deserialize)]
 struct AntigravityQuotaSummaryGroup {
-    #[serde(rename = "displayName")]
+    #[serde(rename = "displayName", alias = "name")]
     display_name: Option<String>,
     description: Option<String>,
     buckets: Option<Vec<AntigravityQuotaSummaryBucket>>,
@@ -176,14 +178,14 @@ struct AntigravityQuotaSummaryGroup {
 
 #[derive(Clone, Deserialize)]
 struct AntigravityQuotaSummaryBucket {
-    #[serde(rename = "bucketId")]
+    #[serde(rename = "bucketId", alias = "id")]
     bucket_id: Option<String>,
-    #[serde(rename = "displayName")]
+    #[serde(rename = "displayName", alias = "name")]
     display_name: Option<String>,
     window: Option<String>,
-    #[serde(rename = "remainingFraction")]
+    #[serde(rename = "remainingFraction", alias = "remaining_fraction")]
     remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
+    #[serde(rename = "resetTime", alias = "reset_time")]
     reset_time: Option<String>,
 }
 
@@ -244,7 +246,7 @@ pub fn provider_availability() -> ProviderAvailability {
     ProviderAvailability {
         claude_code_available: claude_code_credentials_available(),
         codex_available: read_codex_credentials().is_some(),
-        antigravity_available: read_antigravity_credentials().is_some(),
+        antigravity_available: agy::available(),
         opencode_available: read_opencode_credentials().is_some(),
         cursor_available: read_cursor_session_cookie().is_some(),
         grok_available: grok_auth_path()
@@ -289,6 +291,9 @@ fn poll_codex() -> Result<UsageData, PollError> {
 }
 
 fn poll_antigravity() -> Result<UsageData, PollError> {
+    if let Some(result) = agy::poll() {
+        return result;
+    }
     let creds = match read_antigravity_credentials() {
         Some(creds) => creds,
         None => {
@@ -605,7 +610,7 @@ pub fn credential_watch_snapshot(mode: CredentialWatchMode) -> CredentialWatchSn
             .unwrap_or_default();
     }
     if mode == CredentialWatchMode::Antigravity {
-        return vec![antigravity_credential_watch_signature()];
+        return agy::watch();
     }
 
     let sources = match mode {
@@ -1114,14 +1119,23 @@ fn fetch_antigravity_model_quota(
         }
     };
 
-    best_antigravity_section(response.models.into_iter().filter_map(|(model, info)| {
-        let quota = info.quota_info?;
-        if !is_antigravity_display_model(&model) {
-            return None;
+    antigravity_model_section(response).ok_or(PollError::RequestFailed)
+}
+
+fn antigravity_model_section(response: AntigravityModelsResponse) -> Option<UsageSection> {
+    let mut gemini = Vec::new();
+    let mut other = Vec::new();
+    for (model, info) in response.models {
+        let Some(section) = info.quota_info.and_then(antigravity_section_from_quota) else {
+            continue;
+        };
+        if model.starts_with("gemini") {
+            gemini.push(section);
+        } else if is_antigravity_display_model(&model) {
+            other.push(section);
         }
-        antigravity_section_from_quota(quota)
-    }))
-    .ok_or(PollError::RequestFailed)
+    }
+    best_antigravity_section(gemini).or_else(|| best_antigravity_section(other))
 }
 
 fn fetch_antigravity_quota_summary(
@@ -1136,7 +1150,16 @@ fn fetch_antigravity_quota_summary(
         .post(&format!("{base_url}/v1internal:retrieveUserQuotaSummary"))
         .set("Authorization", &format!("Bearer {token}"))
         .set("Content-Type", "application/json")
-        .set("User-Agent", "antigravity")
+        // A bare "antigravity" can yield HTTP 200 with only the Claude/GPT pool.
+        // Request the CLI quota view and identify this monitor and its build.
+        .set(
+            "User-Agent",
+            concat!(
+                "antigravity/cli/",
+                env!("CARGO_PKG_VERSION"),
+                " (QuotaUsageMonitor; os_type=windows; arch=amd64)"
+            ),
+        )
         .send_json(&body)
     {
         Ok(resp) => resp,
@@ -1180,22 +1203,11 @@ fn antigravity_section_from_summary_bucket(
 }
 
 fn antigravity_usage_from_summary(response: AntigravityQuotaSummaryResponse) -> Option<UsageData> {
-    let mut fallback = None;
-
-    for group in response.groups.unwrap_or_default() {
-        let is_gemini = is_antigravity_gemini_summary_group(&group);
-        let usage = antigravity_usage_from_summary_group(group);
-
-        if is_gemini && usage.is_some() {
-            return usage;
-        }
-
-        if fallback.is_none() {
-            fallback = usage;
-        }
-    }
-
-    fallback
+    // Some accounts only return Claude/GPT here despite active Gemini usage.
+    // Let the model endpoint supply Gemini rather than showing a different pool.
+    response.groups?.into_iter()
+        .filter(is_antigravity_gemini_summary_group)
+        .find_map(antigravity_usage_from_summary_group)
 }
 
 fn antigravity_usage_from_summary_group(group: AntigravityQuotaSummaryGroup) -> Option<UsageData> {
@@ -2263,7 +2275,7 @@ fn read_grok_cli_version(path: &str, timeout: Duration) -> Option<String> {
         let result = stdout.take(64 * 1024).read_to_string(&mut output);
         let _ = sender.send(result.ok().map(|_| output));
     });
-    if !wait_for_grok_command(&mut child, timeout) {
+    if !wait_for_cli_command(&mut child, timeout) {
         return None;
     }
     let output = receiver
@@ -2303,7 +2315,7 @@ fn cli_refresh_grok_token() {
             return;
         }
     };
-    wait_for_grok_command(&mut child, Duration::from_secs(30));
+    wait_for_cli_command(&mut child, Duration::from_secs(30));
 }
 
 fn grok_command(grok_path: &str, args: &[&str]) -> Command {
@@ -2366,7 +2378,7 @@ fn resolve_windows_grok_path() -> String {
     .unwrap_or_else(|| "grok.cmd".to_string())
 }
 
-fn wait_for_grok_command(child: &mut std::process::Child, timeout: Duration) -> bool {
+fn wait_for_cli_command(child: &mut std::process::Child, timeout: Duration) -> bool {
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -4611,6 +4623,15 @@ mod tests {
             format_simplified_chinese_values(97.0, Some(weekly_reset), UsageWindowKind::Weekly,),
             "97%  07/17重置"
         );
+    }
+
+    #[test]
+    fn antigravity_model_prefers_gemini_over_busier_claude() {
+        let models = serde_json::from_str(r#"{"models":{
+            "claude-sonnet":{"quotaInfo":{"remainingFraction":0.1}},
+            "gemini-4":{"quotaInfo":{"remainingFraction":0.75}}
+        }}"#).unwrap();
+        assert_eq!(antigravity_model_section(models).unwrap().percentage, 25.0);
     }
 
     #[test]

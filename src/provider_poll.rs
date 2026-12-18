@@ -13,6 +13,8 @@ pub struct Service {
     enabled: bool,
     generation: u64,
     in_flight: Option<u64>,
+    last_started: Option<Instant>,
+    activity_pending: bool,
     next_ticket: u64,
     forced: bool,
     retries: u32,
@@ -147,6 +149,8 @@ impl Monitor {
                 enabled: enabled[id],
                 generation: 0,
                 in_flight: None,
+                last_started: None,
+                activity_pending: false,
                 next_ticket: 0,
                 forced: false,
                 retries: 0,
@@ -161,6 +165,7 @@ impl Monitor {
         for (service, enabled) in self.services.iter_mut().zip(enabled) {
             if service.enabled != enabled {
                 service.enabled = enabled;
+                service.activity_pending = false;
                 service.generation = service.generation.wrapping_add(1);
                 service.due = service
                     .retry_not_before
@@ -177,6 +182,25 @@ impl Monitor {
             service.forced |= include_auth || service.auth.is_none();
         }
     }
+    // Coalesce streaming writes and retain a trailing refresh even if the last
+    // change arrived during a request. Never override authentication or backoff.
+    pub fn activity(&mut self, changed: [bool; 2], now: Instant) -> bool {
+        let mut ready = false;
+        for (s, changed) in self.services[1..=2].iter_mut().zip(changed) {
+            if !s.enabled || s.error.is_some() || s.auth.is_some() || s.retry_not_before.is_some() {
+                s.activity_pending = false;
+                continue;
+            }
+            s.activity_pending |= changed;
+            if s.activity_pending && s.in_flight.is_none()
+                && s.last_started.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(10))
+            {
+                s.due = now;
+                ready = true;
+            }
+        }
+        ready
+    }
     pub fn plan(&mut self, now: Instant) -> Vec<Job> {
         self.services
             .iter_mut()
@@ -187,6 +211,8 @@ impl Monitor {
                 }
                 s.next_ticket = s.next_ticket.wrapping_add(1);
                 s.in_flight = Some(s.next_ticket);
+                s.last_started = Some(now);
+                s.activity_pending = false;
                 let forced = std::mem::take(&mut s.forced);
                 Some(Job {
                     id,
@@ -284,6 +310,11 @@ impl Monitor {
         }
     }
     pub fn reconfigure(&mut self, base: u32, adaptive: bool, now: Instant, wall: SystemTime) {
+        if !adaptive {
+            for s in &mut self.services {
+                s.activity_pending = false;
+            }
+        }
         for s in self
             .services
             .iter_mut()
@@ -411,6 +442,45 @@ impl Service {
 mod tests {
     use super::*;
     use std::sync::{mpsc, Mutex};
+
+    #[test]
+    fn disabling_adaptive_refresh_clears_trailing_activity() {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mut m = Monitor::new([false, true, false, false, false, false, false], now);
+        let jobs = m.plan(now);
+        complete(&mut m, &jobs[0], Ok(usage(20.0)), now, wall);
+        assert!(!m.activity([true, false], now));
+        m.reconfigure(60_000, false, now, wall);
+        m.reconfigure(60_000, true, now, wall);
+        assert!(!m.activity([false, false], now + Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn activity_coalesces_per_provider_and_preserves_backoff() {
+        let start = Instant::now();
+        let wall = SystemTime::now();
+        let mut m = Monitor::new([false, true, true, false, false, false, false], start);
+        let jobs = m.plan(start);
+        assert!(!m.activity([true, false], start));
+        for job in &jobs {
+            complete(&mut m, job, Ok(usage(20.0)), start, wall);
+        }
+        let later = start + Duration::from_secs(10);
+        assert!(!m.activity([true, false], later - Duration::from_secs(1)));
+        assert!(m.activity([false, false], later));
+        let jobs = m.plan(later);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, 1);
+        complete(&mut m, &jobs[0], Err(PollError::RateLimited(Some(60_000))), later, wall);
+        let next = later + Duration::from_secs(12);
+        assert!(m.activity([true, true], next));
+        let jobs = m.plan(next);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, 2);
+        complete(&mut m, &jobs[0], Err(PollError::AuthRequired), next, wall);
+        assert!(!m.activity([true, true], next + Duration::from_secs(12)));
+    }
 
     #[test]
     fn server_retry_deadline_survives_manual_refresh_and_selection_changes() {

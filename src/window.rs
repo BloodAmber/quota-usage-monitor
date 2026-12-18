@@ -3590,6 +3590,7 @@ pub fn run() {
         // Initial poll
         let send_hwnd = SendHwnd::from_hwnd(hwnd);
         request_poll(send_hwnd, false);
+        watch_cli_activity(send_hwnd);
 
         schedule_auto_update_check(hwnd);
         begin_update_check(hwnd, false);
@@ -4432,6 +4433,33 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
                 "ERR"
             }
         }
+    }
+}
+
+fn watch_cli_activity(hwnd: SendHwnd) {
+    let result = std::thread::Builder::new().name("quota-activity".into()).spawn(move || {
+        let mut activity = crate::activity::Activity::default();
+        while !EXIT_IN_PROGRESS.load(Ordering::Acquire) {
+            let enabled = {
+                let state = lock_state();
+                let Some(s) = state.as_ref() else { break };
+                [s.adaptive_refresh && s.show_codex, s.adaptive_refresh && s.show_antigravity]
+            };
+            let dir = enabled[1].then(poller::agy_activity_dir).flatten();
+            let changed = activity.sample(dir.as_deref(), enabled);
+            let ready = {
+                let mut state = lock_state();
+                let Some(s) = state.as_mut() else { break };
+                s.adaptive_refresh && s.monitor.activity(changed, Instant::now())
+            };
+            if ready {
+                start_poll(hwnd, true);
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+    if let Err(error) = result {
+        diagnose::log_error("unable to start CLI activity watcher", error);
     }
 }
 

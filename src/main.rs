@@ -3,6 +3,7 @@
 
 use std::io::Write;
 
+mod activity;
 mod diagnose;
 mod localization;
 mod models;
