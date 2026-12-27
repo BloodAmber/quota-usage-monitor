@@ -235,13 +235,13 @@ const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
 const WM_APP_TASKBAR_CREATED: u32 = WM_APP + 4;
 const WATCHDOG_TASKBAR_REFRESH_WPARAM: usize = 1;
 const WM_APP_MONITOR_REFRESH: u32 = WM_APP + 5;
-const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
+const TIMER_TRAY_LAYOUT: usize = 9;
+const TRAY_CLEARANCE: i32 = 4;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
 /// recreates the taskbar and wipes our tray-icon registration).
 const TASKBAR_WATCH_INTERVAL_SECS: u64 = 2;
 
-static SUPPRESS_TRAY_REPOSITION_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static MONITOR_TRANSITION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static PENDING_MONITOR_REFRESH: AtomicBool = AtomicBool::new(false);
 static PENDING_SETTING_CHANGE: AtomicBool = AtomicBool::new(false);
@@ -2064,13 +2064,14 @@ fn taskbar_at_point(pt: POINT) -> Option<(usize, native_interop::TaskbarWindow)>
 }
 
 fn tray_left_for_taskbar(taskbar_hwnd: HWND, taskbar_rect: RECT) -> i32 {
-    let mut tray_left = taskbar_rect.right;
-    if let Some(tray_hwnd) = native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd") {
-        if let Some(tray_rect) = native_interop::get_window_rect_safe(tray_hwnd) {
-            tray_left = tray_rect.left;
-        }
-    }
-    tray_left
+    let tray = native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd")
+        .and_then(native_interop::get_window_rect_safe);
+    tray_boundary(taskbar_rect, tray, sc(TRAY_CLEARANCE))
+}
+
+fn tray_boundary(taskbar: RECT, tray: Option<RECT>, clearance: i32) -> i32 {
+    tray.filter(|r| r.left > taskbar.left && r.left < taskbar.right && r.right > r.left)
+        .map_or(taskbar.right, |r| (r.left - clearance).max(taskbar.left))
 }
 
 fn clamp_offset_for_taskbar(taskbar_hwnd: HWND, taskbar_rect: RECT, offset: i32) -> i32 {
@@ -3159,41 +3160,75 @@ fn usage_percent_for_display(language: LanguageId, used_percentage: f64) -> f64 
 fn total_widget_width_for(active_models: i32, language: LanguageId, appearance: Appearance) -> i32 {
     let bar_segments = row_bar_segment_count(active_models);
     let (label_width, text_width) = usage_layout_widths(language, appearance);
-    let model_width = model_usage_width(bar_segments, text_width, appearance);
+    let columns = model_usage_width(bar_segments, text_width, appearance) * active_models;
+    widget_width_from_columns(active_models, label_width, columns, appearance)
+}
 
+fn widget_width_from_columns(count: i32, label: i32, columns: i32, appearance: Appearance) -> i32 {
     sc(LEFT_DIVIDER_W)
         + sc(DIVIDER_RIGHT_MARGIN)
-        + label_width
+        + label
         + sc(LABEL_RIGHT_MARGIN)
-        + model_width * active_models
-        + appearance.provider_spacing.scaled_gap() * (active_models - 1)
+        + columns
+        + appearance.provider_spacing.scaled_gap() * (count - 1)
         + sc(RIGHT_MARGIN)
 }
 
+// Initial creation and settings previews can use sample values. The live HWND
+// must match the painted columns: even a nearly invisible layered background
+// receives clicks and can otherwise cover Explorer's notification chevron.
 fn total_widget_width() -> i32 {
-    let (active_models, language, appearance) = {
+    let (language, appearance, session, weekly, display) = {
         let state = lock_state();
-        state
-            .as_ref()
-            .map(|s| {
-                let visibility = effective_provider_visibility(s);
-                (
-                    active_model_count(
-                        visibility[0],
-                        visibility[1],
-                        visibility[2],
-                        visibility[3],
-                        visibility[4],
-                        visibility[5],
-                        visibility[6],
-                    ),
-                    s.language,
-                    s.appearance,
-                )
-            })
-            .unwrap_or((1, LanguageId::English, Appearance::default()))
+        let Some(s) = state.as_ref() else {
+            return total_widget_width_for(1, LanguageId::English, Appearance::default());
+        };
+        let visible = effective_provider_visibility(s);
+        let display = ProviderId::ALL
+            .into_iter()
+            .filter(|id| visible[id.index()])
+            .map(|id| provider_display(s, id))
+            .collect::<Vec<_>>();
+        (
+            s.language,
+            s.appearance,
+            s.show_session_window,
+            s.show_weekly_window,
+            display,
+        )
     };
-    total_widget_width_for(active_models, language, appearance)
+    measured_widget_width(language, appearance, session, weekly, &display)
+}
+
+fn measured_widget_width(
+    language: LanguageId,
+    appearance: Appearance,
+    session: bool,
+    weekly: bool,
+    display: &[ProviderDisplay],
+) -> i32 {
+    if display.is_empty() {
+        return total_widget_width_for(1, language, appearance);
+    }
+    let count = display.len() as i32;
+    let dc = unsafe { GetDC(HWND::default()) };
+    if dc.is_invalid() {
+        return total_widget_width_for(count, language, appearance);
+    }
+    let columns = display
+        .iter()
+        .map(|d| {
+            let width = visible_text_width(
+                dc, &d.session_text, &d.weekly_text, session, weekly, appearance,
+            );
+            model_usage_width(row_bar_segment_count(count), width, appearance)
+        })
+        .sum();
+    unsafe {
+        ReleaseDC(HWND::default(), dc);
+    }
+    let (label, _) = usage_layout_widths(language, appearance);
+    widget_width_from_columns(count, label, columns, appearance)
 }
 
 fn claude_accent_color() -> Color {
@@ -3689,19 +3724,10 @@ fn update_quota_tooltips() {
                 if !visible {
                     continue;
                 }
-                // Match the compact provider columns used by paint_content,
-                // rather than the worst-case width reserved by the window.
                 let dc = unsafe { GetDC(s.visual_hwnd.to_hwnd()) };
-                let text_width = (if s.show_session_window {
-                    usage_value_width(dc, session, s.appearance)
-                } else {
-                    0
-                })
-                .max(if s.show_weekly_window {
-                    usage_value_width(dc, weekly, s.appearance)
-                } else {
-                    0
-                });
+                let text_width = visible_text_width(
+                    dc, session, weekly, s.show_session_window, s.show_weekly_window, s.appearance,
+                );
                 unsafe {
                     ReleaseDC(s.visual_hwnd.to_hwnd(), dc);
                 }
@@ -3740,6 +3766,15 @@ fn update_quota_tooltips() {
         (s.visual_hwnd.to_hwnd(), regions)
     };
     quota_tooltip::sync(hwnd, regions);
+}
+
+// Only content changes need a fresh measurement. Topology recovery can
+// deliberately request a repaint without moving an existing attachment.
+fn render_changed_content() {
+    if !MONITOR_TRANSITION_IN_PROGRESS.load(Ordering::Acquire) {
+        position_at_taskbar_without_save();
+    }
+    render_layered();
 }
 
 /// Render opaque taskbar content with ClearType via UpdateLayeredWindow.
@@ -4313,16 +4348,10 @@ fn paint_content(
             },
         ];
         let provider_text_widths = providers.map(|provider| {
-            (if show_session_window {
-                usage_value_width(hdc, provider.session_text, appearance)
-            } else {
-                0
-            })
-            .max(if show_weekly_window {
-                usage_value_width(hdc, provider.weekly_text, appearance)
-            } else {
-                0
-            })
+            visible_text_width(
+                hdc, provider.session_text, provider.weekly_text,
+                show_session_window, show_weekly_window, appearance,
+            )
         });
         let icon_tint = appearance.usage_text_color.or_else(|| {
             appearance
@@ -4749,7 +4778,7 @@ fn check_theme_change() {
 
 fn check_language_change() {
     if update_language_change() {
-        render_layered();
+        render_changed_content();
     }
 }
 
@@ -4761,29 +4790,6 @@ fn update_display() {
     };
 
     refresh_usage_texts(s);
-}
-
-fn suppress_tray_reposition_for(duration: Duration) {
-    let mut until = SUPPRESS_TRAY_REPOSITION_UNTIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *until = Some(Instant::now() + duration);
-}
-
-fn tray_reposition_is_suppressed() -> bool {
-    let now = Instant::now();
-    let mut until = SUPPRESS_TRAY_REPOSITION_UNTIL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    match *until {
-        Some(deadline) if now < deadline => true,
-        Some(_) => {
-            *until = None;
-            false
-        }
-        None => false,
-    }
 }
 
 fn position_at_taskbar() {
@@ -4845,7 +4851,7 @@ fn taskbar_window_position(
     offset: i32,
     anchor_left: bool,
 ) -> Option<(native_interop::WindowPosition, i32)> {
-    let width = widget_width.max(1);
+    let width = widget_width.max(1).min((tray_left - taskbar_rect.left).max(1));
     let mut client_rect = RECT::default();
     if unsafe { GetClientRect(taskbar_hwnd, &mut client_rect) }.is_err() {
         return None;
@@ -4880,7 +4886,8 @@ fn placement_matches(rect: RECT, position: native_interop::WindowPosition) -> bo
         && rect.bottom - rect.top == position.height
 }
 
-fn position_at_taskbar_with_save(save_offset: bool) {
+/// Returns true when the visual needs repainting at a new position or size.
+fn position_at_taskbar_with_save(save_offset: bool) -> bool {
     refresh_dpi();
     // Drop the app-state lock before any Win32 call that may synchronously
     // re-enter our window procedure.
@@ -4888,12 +4895,12 @@ fn position_at_taskbar_with_save(save_offset: bool) {
         let state = lock_state();
         let s = match state.as_ref() {
             Some(s) => s,
-            None => return,
+            None => return false,
         };
 
         // Don't fight the user's drag
         if s.dragging {
-            return;
+            return false;
         }
 
         (
@@ -4910,13 +4917,13 @@ fn position_at_taskbar_with_save(save_offset: bool) {
     let (parent, position, clamped_offset) = if embedded {
         let Some(taskbar_hwnd) = taskbar_hwnd else {
             diagnose::log("embedded widget has no taskbar handle");
-            return;
+            return false;
         };
         let Some(taskbar_rect) = native_interop::get_taskbar_rect(taskbar_hwnd)
             .or_else(|| native_interop::get_window_rect_safe(taskbar_hwnd))
         else {
             diagnose::log("position_at_taskbar skipped: unable to query taskbar rect");
-            return;
+            return false;
         };
         let tray_left = tray_left_for_taskbar(taskbar_hwnd, taskbar_rect);
         let Some((position, offset)) = taskbar_window_position(
@@ -4929,7 +4936,7 @@ fn position_at_taskbar_with_save(save_offset: bool) {
             anchor_left,
         ) else {
             diagnose::log("position_at_taskbar skipped: taskbar client coordinates unavailable");
-            return;
+            return false;
         };
         (Some(taskbar_hwnd), position, offset)
     } else {
@@ -4939,13 +4946,13 @@ fn position_at_taskbar_with_save(save_offset: bool) {
             resolve_monitor_target(&monitors, &taskbars, monitor_device.as_deref(), None)
         else {
             diagnose::log("position_at_taskbar skipped: no active display");
-            return;
+            return false;
         };
         if target.taskbar.is_some() {
             diagnose::log(
                 "floating reposition skipped: selected display has a taskbar; waiting to embed",
             );
-            return;
+            return false;
         }
         let position = floating_window_position(
             target.monitor.rect,
@@ -5002,7 +5009,7 @@ fn position_at_taskbar_with_save(save_offset: bool) {
     });
     if !already_positioned && !native_interop::position_window(hwnd, parent, position) {
         diagnose::log("position_at_taskbar failed to reposition widget");
-        return;
+        return false;
     }
     let dpi_before_refresh = CURRENT_DPI.load(Ordering::Relaxed);
     refresh_dpi();
@@ -5010,7 +5017,9 @@ fn position_at_taskbar_with_save(save_offset: bool) {
         // A move across displays can change DPI only after the first native
         // placement. Recompute once using the new scale and clamp again.
         position_at_taskbar_without_save();
+        return true;
     }
+    !already_positioned
 }
 
 fn compute_anchor_x(
@@ -5042,43 +5051,14 @@ unsafe extern "system" fn on_tray_location_changed(
     _thread: u32,
     _time: u32,
 ) {
-    static LAST_REPOSITION: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
-    if MONITOR_TRANSITION_IN_PROGRESS.load(Ordering::Acquire) {
-        return;
-    }
-
-    let is_tray = {
+    let controller = {
         let state = lock_state();
-        state
-            .as_ref()
-            .and_then(|s| s.tray_notify_hwnd)
-            .map(|h| h == hwnd)
-            .unwrap_or(false)
+        state.as_ref().filter(|s| s.tray_notify_hwnd == Some(hwnd)).map(|s| s.hwnd)
     };
-
-    if is_tray {
-        if tray_reposition_is_suppressed() {
-            return;
-        }
-
-        let should_reposition = {
-            let mut last = LAST_REPOSITION.lock().unwrap_or_else(|e| e.into_inner());
-            let now = std::time::Instant::now();
-            if last
-                .map(|t| now.duration_since(t).as_millis() > 500)
-                .unwrap_or(true)
-            {
-                *last = Some(now);
-                true
-            } else {
-                false
-            }
-        };
-        if should_reposition {
-            position_at_taskbar();
-            render_layered();
-        }
+    if let Some(controller) = controller {
+        // Explorer can resize the tray several times while adding an icon.
+        // Coalesce the burst without discarding the final geometry change.
+        SetTimer(controller.to_hwnd(), TIMER_TRAY_LAYOUT, 80, None);
     }
 }
 
@@ -5335,8 +5315,16 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_COUNTDOWN => {
                     update_display();
-                    render_layered();
+                    render_changed_content();
                     schedule_countdown_timer();
+                }
+                TIMER_TRAY_LAYOUT => {
+                    let _ = KillTimer(hwnd, TIMER_TRAY_LAYOUT);
+                    if !MONITOR_TRANSITION_IN_PROGRESS.load(Ordering::Acquire)
+                        && position_at_taskbar_with_save(false)
+                    {
+                        render_layered();
+                    }
                 }
                 TIMER_TASKBAR_RETRY => {
                     let placement = refresh_monitor_selection(hwnd);
@@ -5358,7 +5346,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 TIMER_FRESHNESS => {
                     update_display();
-                    render_layered();
+                    render_changed_content();
                     if settings_ui::is_open() && refresh_settings_availability() {
                         publish_settings();
                     }
@@ -5373,11 +5361,8 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_USAGE_UPDATED => {
             check_theme_change();
             check_language_change();
-            render_layered();
+            render_changed_content();
             schedule_countdown_timer();
-            suppress_tray_reposition_for(Duration::from_millis(
-                TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS,
-            ));
             sync_tray_icons(hwnd);
             LRESULT(0)
         }
@@ -5509,7 +5494,10 @@ unsafe extern "system" fn wnd_proc(
                 let proposed_offset = start_offset
                     .saturating_add(start_x.saturating_sub(pt.x))
                     .max(0);
-                let width = total_widget_width();
+                // Keep the grabbed edge stable while quota text changes.
+                let width = native_interop::get_window_rect_safe(widget_hwnd)
+                    .map(|rect| rect.right - rect.left)
+                    .unwrap_or_else(total_widget_width);
                 let height = sc(WIDGET_HEIGHT);
                 let placement = if embedded {
                     taskbar_hwnd.and_then(|taskbar_hwnd| {
@@ -5641,6 +5629,9 @@ unsafe extern "system" fn wnd_proc(
                     if let Some(state) = lock_state().as_mut() {
                         state.tray_offset = drag_offset_to_persist(drag_offset, monitor_transition);
                     }
+                }
+                if matches!(monitor_transition, DragMonitorTransition::None) {
+                    render_changed_content();
                 }
                 // Persist once, after any failed cross-taskbar move has restored
                 // the old placement offset and successful moves have been clamped.
@@ -7811,10 +7802,14 @@ fn model_usage_width(segment_count: i32, text_width: i32, appearance: Appearance
         + text_width
 }
 
-/// Keep the next provider close to the text that is actually visible, while
-/// measuring reset strings with the same font used by the quota renderer.
-/// The widget still reserves the translated worst-case width in its overall
-/// size, so a later long reset value can never be clipped by the window edge.
+/// Use the wider visible row for painting, tooltip regions and the live window.
+fn visible_text_width(
+    dc: HDC, session: &str, weekly: &str, show_session: bool, show_weekly: bool, appearance: Appearance,
+) -> i32 {
+    let row = |visible, value| if visible { usage_value_width(dc, value, appearance) } else { 0 };
+    row(show_session, session).max(row(show_weekly, weekly))
+}
+
 fn usage_value_width(hdc: HDC, value: &str, appearance: Appearance) -> i32 {
     let percent_width = if appearance.show_percentage {
         sc(quota_text::percent_width(appearance.font_px()))
@@ -8187,6 +8182,45 @@ mod tests {
         ] {
             assert!(!placement_matches(rect, changed));
         }
+    }
+
+    #[test]
+    fn compact_columns_follow_the_widest_visible_row() {
+        let a = Appearance::default();
+        let short = ProviderDisplay {
+            session_text: "--".into(),
+            weekly_text: "--".into(),
+            session_percent: 0.0,
+            weekly_percent: 0.0,
+        };
+        let long = ProviderDisplay {
+            weekly_text: "95%  01/03重置".into(),
+            ..short.clone()
+        };
+        let width = |items: &[ProviderDisplay], weekly| {
+            measured_widget_width(LanguageId::SimplifiedChinese, a, true, weekly, items)
+        };
+        let compact = width(&[short.clone(), short.clone()], true);
+        let mixed = width(&[short.clone(), long.clone()], true);
+        let wide = width(&[long.clone(), long.clone()], true);
+        assert!(compact < mixed && mixed < wide);
+        assert_eq!(mixed - compact, wide - mixed);
+        assert_eq!(compact, width(&[short, long], false));
+        assert!(wide < total_widget_width_for(2, LanguageId::SimplifiedChinese, a));
+    }
+
+    #[test]
+    fn tray_boundary_reserves_space_after_icon_changes() {
+        let taskbar = RECT { left: 0, top: 1368, right: 2560, bottom: 1440 };
+        for left in [2083, 2051, 2019, 2115] {
+            let tray = RECT { left, ..taskbar };
+            let end = tray_boundary(taskbar, Some(tray), 4);
+            for width in [402, 478] {
+                assert_eq!(compute_anchor_x(0, end, width, 0, false) + width, left - 4);
+            }
+        }
+        assert_eq!(tray_boundary(taskbar, None, 4), taskbar.right);
+        assert_eq!(tray_boundary(taskbar, Some(RECT::default()), 4), taskbar.right);
     }
 
     #[test]
@@ -10354,7 +10388,7 @@ unsafe fn handle_command(hwnd: HWND, id: u16) {
                 set_window_title(hwnd, strings);
             }
             save_state_settings();
-            render_layered();
+            render_changed_content();
         }
         id if id == tray_icon::IDM_TOGGLE_WIDGET => {
             toggle_widget_visibility(hwnd);
